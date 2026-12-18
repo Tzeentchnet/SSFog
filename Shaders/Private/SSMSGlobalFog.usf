@@ -1,0 +1,140 @@
+// Copyright (C) 2015, 2016 Keijiro Takahashi, OCASM
+// UE 5.8 Port Copyright (C) 2026 SSFog Contributors. MIT License.
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ScreenPass.ush"
+#include "/Engine/Private/SceneTexturesCommon.ush"
+
+#ifndef SSMS_DISTANCE_FOG
+#define SSMS_DISTANCE_FOG 1
+#endif
+
+#ifndef SSMS_HEIGHT_FOG
+#define SSMS_HEIGHT_FOG 1
+#endif
+
+#ifndef SSMS_APPLY_FOG_TO_SCENE
+#define SSMS_APPLY_FOG_TO_SCENE 1
+#endif
+
+Texture2D SceneColorTexture;
+SamplerState SceneColorSampler;
+SCREEN_PASS_TEXTURE_VIEWPORT(SceneColorViewport)
+
+// x = FogHeight (m), y = FdotC (CameraZ - FogHeight in m), z = k (FdotC <= 0 ? 1 : 0), w = HeightDensity * 0.5
+float4 HeightParams;
+// x = -max(StartDistance, 0) in m, y = ExcludeFarPixels (1.0 or 2.0)
+float4 DistanceParams;
+// x = density * 1.2011224087 (Exp2), y = density * 1.4426950408 (Exp), z = -invDiff (Linear), w = end * invDiff (Linear)
+float4 SceneFogParams;
+// x = FogMode (1=Linear, 2=Exp, 3=Exp2), y = bUseRadialDistance (0 or 1)
+int4 SceneFogMode;
+
+// rgb = FogColor (linear), w = MaxDensity
+float4 FogColorAndMaxDensity;
+// rgb = FogTint (linear), w = EnergyLoss
+float4 FogTintAndEnergyLoss;
+
+float ComputeFogFactor(float Coord)
+{
+	float FogFac = 0.0f;
+	if (SceneFogMode.x == 1)
+	{
+		FogFac = Coord * SceneFogParams.z + SceneFogParams.w;
+	}
+	else if (SceneFogMode.x == 2)
+	{
+		FogFac = exp2(-(SceneFogParams.y * Coord));
+	}
+	else if (SceneFogMode.x == 3)
+	{
+		float Factor = SceneFogParams.x * Coord;
+		FogFac = exp2(-(Factor * Factor));
+	}
+	return saturate(FogFac);
+}
+
+float ComputeDistance(float3 CameraToPixelMeters, float SceneDepthMeters)
+{
+	float Dist = (SceneFogMode.y == 1) ? length(CameraToPixelMeters) : SceneDepthMeters;
+	Dist -= View.NearPlane * 0.01f;
+	return Dist;
+}
+
+// Lengyel half-space height fog (adapted to UE Z-up, in meters)
+float ComputeHalfSpace(float3 CameraToPixelMeters)
+{
+	float FH = HeightParams.x;
+	float FdotC = HeightParams.y;
+	float K = HeightParams.z;
+	float3 aV = HeightParams.w * CameraToPixelMeters;
+	float FdotV = CameraToPixelMeters.z;
+	float FdotP = FdotC + FdotV;
+	float C1 = K * (FdotP + FdotC);
+	float C2 = (1.0f - 2.0f * K) * FdotP;
+	float G = min(C2, 0.0f);
+	G = -length(aV) * (C1 - (G * G) / max(abs(FdotV), 1.0e-5f));
+	return G;
+}
+
+void MainPS(
+	noperspective float4 UVAndScreenPos : TEXCOORD0,
+#if SSMS_APPLY_FOG_TO_SCENE
+	out float4 OutSceneColor : SV_Target0,
+	out float OutFogMask : SV_Target1
+#else
+	out float OutFogMask : SV_Target0
+#endif
+)
+{
+	float2 InputUV = UVAndScreenPos.xy;
+	float2 ViewportUV = (InputUV - SceneColorViewport_UVViewportMin) * SceneColorViewport_UVViewportSizeInverse;
+	float2 DepthUV = clamp(ViewportUVToBufferUV(ViewportUV), View.BufferBilinearUVMinMax.xy, View.BufferBilinearUVMinMax.zw);
+
+	float DeviceZ = SceneTexturesStruct.SceneDepthTexture.SampleLevel(SceneTexturesStruct.PointClampSampler, DepthUV, 0).r;
+	float SceneDepthCm = ConvertFromDeviceZ(DeviceZ);
+	float2 ScreenPos = ViewportUVToScreenPos(ViewportUV);
+
+	float3 CameraToPixelCm;
+	if (IsOrthoProjection())
+	{
+		float4 TranslatedWorldPos = mul(float4(ScreenPos, SceneDepthCm, 1.0f), View.ScreenToTranslatedWorld);
+		CameraToPixelCm = TranslatedWorldPos.xyz - View.TranslatedWorldCameraOrigin;
+	}
+	else
+	{
+		float3 ScreenVector = mul(float4(ScreenPos, 1.0f, 0.0f), View.ScreenToTranslatedWorld).xyz;
+		CameraToPixelCm = ScreenVector * SceneDepthCm;
+	}
+
+	float SceneDepthMeters = SceneDepthCm * 0.01f;
+	float3 CameraToPixelMeters = CameraToPixelCm * 0.01f;
+
+	float G = DistanceParams.x;
+#if SSMS_DISTANCE_FOG
+	G += ComputeDistance(CameraToPixelMeters, SceneDepthMeters);
+#endif
+#if SSMS_HEIGHT_FOG
+	G += ComputeHalfSpace(CameraToPixelMeters);
+#endif
+
+	float FogFac = ComputeFogFactor(max(0.0f, G));
+
+	// Exclude far-plane / skybox pixels when requested (UE uses Reverse-Z where far plane is DeviceZ == 0)
+	if (DistanceParams.y < 1.5f && DeviceZ <= 1.0e-6f)
+	{
+		FogFac = 1.0f;
+	}
+
+	OutFogMask = saturate(1.0f - FogFac);
+
+#if SSMS_APPLY_FOG_TO_SCENE
+	float4 SceneColor = SceneColorTexture.SampleLevel(SceneColorSampler, InputUV, 0);
+	float MaxDensity = FogColorAndMaxDensity.w;
+	float3 FogColor = FogColorAndMaxDensity.rgb * FogTintAndEnergyLoss.rgb * View.PreExposure;
+	float EnergyLoss = clamp(FogTintAndEnergyLoss.w, 0.001f, 100.0f);
+	float3 SceneColorDark = SceneColor.rgb * pow(max(FogFac, 1.0e-6f), EnergyLoss);
+	float3 FoggedRGB = lerp(FogColor, lerp(SceneColor.rgb, SceneColorDark, MaxDensity), clamp(FogFac, 1.0f - MaxDensity, 1.0f));
+	OutSceneColor = float4(FoggedRGB, SceneColor.a);
+#endif
+}

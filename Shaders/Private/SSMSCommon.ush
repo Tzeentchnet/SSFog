@@ -1,0 +1,69 @@
+// Copyright (C) 2015, 2016 Keijiro Takahashi, OCASM
+// UE 5.8 Port Copyright (C) 2026 SSFog Contributors. MIT License.
+
+#pragma once
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ScreenPass.ush"
+
+#ifndef SSMS_FADE_RAMP_MODE
+#define SSMS_FADE_RAMP_MODE 0
+#endif
+
+float Brightness(float3 C)
+{
+	return max(max(C.r, C.g), C.b);
+}
+
+float3 Median(float3 A, float3 B, float3 C)
+{
+	return A + B + C - min(min(A, B), C) - max(max(A, B), C);
+}
+
+float3 SafeHDR(float3 C)
+{
+	return min(max(C, 0.0f), 65000.0f);
+}
+
+float4 SafeHDR(float4 C)
+{
+	return min(max(C, 0.0f), 65000.0f);
+}
+
+float EvaluateFadeRampPreset(float D, uint PresetIndex)
+{
+	D = saturate(D);
+	if (PresetIndex == 0u)
+	{
+		return D;
+	}
+	if (PresetIndex == 1u)
+	{
+		return D * D;
+	}
+	if (PresetIndex == 2u)
+	{
+		return D * D * D;
+	}
+	return D * D * D * D;
+}
+
+float AdjustFadeDepth(
+	float Depth,
+	uint PresetIndex,
+	Texture2D FadeRampTexture,
+	SamplerState FadeRampSampler,
+	StructuredBuffer<float> FadeRampLUT)
+{
+#if SSMS_FADE_RAMP_MODE == 1
+	return saturate(FadeRampTexture.SampleLevel(FadeRampSampler, float2(saturate(Depth), 0.5f), 0).r);
+#elif SSMS_FADE_RAMP_MODE == 2
+	float Scaled = saturate(Depth) * 255.0f;
+	uint Index0 = min((uint)floor(Scaled), 255u);
+	uint Index1 = min(Index0 + 1u, 255u);
+	float Frac = Scaled - (float)Index0;
+	return saturate(lerp(FadeRampLUT[Index0], FadeRampLUT[Index1], Frac));
+#else
+	return EvaluateFadeRampPreset(Depth, PresetIndex);
+#endif
+}
