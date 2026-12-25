@@ -40,14 +40,22 @@ The plugin ships sample content under `/SSMS/`:
 
 ### Regenerating the Sample Scene & Capturing Screenshots via Python
 
-If you want to rebuild `/SSMS/Maps/SSMSSample` or re-capture the comparison screenshots automatically (requires `PythonScriptPlugin` and `EditorScriptingUtilities` enabled):
+Enable `PythonScriptPlugin` and `EditorScriptingUtilities`. From the plugin root, run a separate unattended editor with the shipped sample map. Adjust the engine and project paths for your machine.
 
 ```powershell
-"E:\EpicGames\UE_5.8\Engine\Build\BatchFiles\..." # or directly:
-"E:\EpicGames\UE_5.8\Engine\Binaries\Win64\UnrealEditor.exe" "<PathToProject>.uproject" -ExecCmds="py f:/GitHub/SSFog/Scripts/build_and_capture_sample.py" -Unattended -NoSplash -NoSound -ResX=1280 -ResY=720 -Windowed
+$scriptPath = (Resolve-Path ./Scripts/build_and_capture_sample.py).Path
+& "E:\EpicGames\UE_5.8\Engine\Binaries\Win64\UnrealEditor.exe" "C:\Projects\MyProject\MyProject.uproject" /SSMS/Maps/SSMSSample "-ExecCmds=py `"$scriptPath`"" -Unattended -NoSplash -NoSound -ResX=1280 -ResY=720 -Windowed
 ```
 
-> Note: Use `-ExecCmds="py ..."` rather than `-ExecutePythonScript=...` so the editor remains open across Slate ticks while `AutomationLibrary.take_high_res_screenshot` completes each shot.
+The script captures seven PNGs in a unique folder under the project's `Saved/Screenshots/SSMS`, checks completion and dimensions, then quits. Check the log for `[SSMS_Sample] Verified`. Use `-ExecCmds` so Slate keeps ticking during capture.
+
+- Default capture leaves the map and materials on disk unchanged.
+- Append `-SSMSValidate` to disable engine bloom, request TSR and capture 19 images. These cover legacy gain, zero intensity, pass-through, injection stages, half resolution, texture and curve ramps, mask-only fog, offset views and an orthographic camera. Shots 17 and 18 use Unreal's `r.Test.ViewRectOffset 5`, which doubles each internal buffer dimension for a single view. Shot 19 creates a temporary wall at 20 m and tests the radial fog mask across it. The test scene changes are never saved.
+- Append `-SSMSRebuildSample` **only to overwrite the sample map and materials** before capturing. If the map is missing, omit the map argument.
+
+Run `python Scripts/check_captures.py "<validation folder>"` with desktop Python and Pillow to compare the PNGs. The script reports mean absolute differences in 8-bit RGB units. It checks equivalent rendering paths, verifies that scattering and gain changes affect the image, and checks white texture and empty curve debug values. This is a smoke test. Measure exposure and HDR headroom on the linear buffers before tone mapping.
+
+Run `SSMS.Rendering` in the Unreal Automation test window for the pyramid and linear fog coefficient checks.
 
 ---
 
@@ -74,13 +82,14 @@ Under **`SSMS | Global Fog`** on `USSMSFogComponent`:
 ### Option A: All-in-One SSMS Global Fog (Default, matches Unity `SSMSGlobalFog`)
 Keep **`bApplyGlobalFog = true`**:
 - **`bDistanceFog` / `bHeightFog`**: Enable distance attenuation, Lengyel half-space height fog (UE Z-up), or both.
-- **`bExcludeFarPixels`**: Prevents fogging sky/far-plane pixels (`DeviceZ == 0`).
+- **`bExcludeFarPixels`**: Both distance and height fog skip clear-depth pixels (`DeviceZ == 0`). Distant opaque geometry remains eligible for fog.
 - **`bUseRadialDistance`**: Uses Euclidean camera-to-pixel distance instead of view-space Z depth.
 - **`Height`** (cm) & **`HeightDensity`**: Controls the Z-plane top of the height fog and its falloff steepness.
 - **`StartDistance`** (cm): Pushes fog away from the camera.
-- **`FogMode`** (`Linear`, `Exponential`, `Exponential2`), **`FogDensity`** (per meter), **`FogStart`** / **`FogEnd`** (cm).
+- **`FogMode`** (`Linear`, `Exponential`, `Exponential2`), **`FogDensity`** (per meter), **`FogStart`** / **`FogEnd`** (cm). Linear fog switches on at the start if the end is equal to or below it.
 - **`MaxDensity`** (`0..1`): Caps maximum fog opacity. Values slightly below `1.0` (e.g., `0.88–0.96`) let bright emissive lights punch through dense fog for strong scattering halos.
-- **`EnergyLoss`** (`0..100`): Artistic darkening of scene color inside fog (`pow(fogFac, EnergyLoss)`).
+- **`EnergyLoss`** (`0..100`): Artistic darkening of scene color inside fog (`pow(fogFac, EnergyLoss)`). Zero disables this darkening.
+- **Scattering mask** remains independent of `MaxDensity`. To disable both effects, turn off the component or set `r.SSMS.Enable 0`.
 - **`FogColor`** & **`FogTint`**: Base linear fog color and multiplicative tint (automatically scaled by `View.PreExposure` in the shader).
 
 ### Option B: Pair Scattering with Unreal's Native `ExponentialHeightFog`
@@ -96,9 +105,11 @@ Under **`SSMS | Scattering`** on `USSMSFogComponent`:
 
 - **`bEnableScattering`**: Toggles the prefilter + mip-pyramid scattering passes.
 - **`Radius`** (`1..7`): Resolution-independent spread of the veiling glow. Higher values add more mip levels.
-- **`BlurWeight`** (`0.1..100`): Boosts lower-mip blur energy during the upsample combiner loop (`(base + blur * (1 + BlurWeight)) / (1 + BlurWeight * 0.735)`). Increase (`2.0–6.0`) for soft, wide atmospheric glow; watch for blocky artifacts at extreme values if `bHighQuality` is off.
+- **`BlurWeight`** (`0.1..100`) adjusts the contribution of coarse mip levels. Increasing it broadens the halo. The normalized pyramid keeps uniform patches at the same brightness as levels are added.
+- **`ScatteringGain`** multiplies the filtered light before composition. Start at 1 and raise it for brighter halos.
+- **`bLegacyGain`** restores the original gain divided by radius for scenes tuned to version 1.0. The default is off for all scenes. It affects final composition only. Debug view 3 always shows the normalized blur.
 - **`Intensity`** (`0..1`): Clamps the final blend factor between the scene color and scattered light.
-- **`Threshold`** & **`SoftKnee`**: Linear brightness threshold and smooth knee before scattering; leave `Threshold = 0.0` for physically motivated all-light scattering through fog.
+- **`Threshold`** and **`SoftKnee`** filter scene-linear brightness before scattering. Zero threshold admits all light. Both the threshold and anti-flicker weights account for pre-exposure.
 - **`bHighQuality`**: Uses a full-resolution prefilter buffer and 9-tap tent upsampler (`true`) vs. half-resolution prefilter and 4-tap box upsampler (`false`).
 - **`bAntiFlicker`**: Enables a 5-tap median prefilter and Karis luma-weighted first downsample to suppress sub-pixel specular/emissive shimmering.
 - **`BlurTint`**: Tints the scattered light buffer.
@@ -121,10 +132,12 @@ Under **`SSMS | Scattering`** on `USSMSFogComponent`:
 
 - **`Linear`**: `d`
 - **`NonLinear1`**: `d^2` (strong scattering even in mid-density fog)
-- **`NonLinear2`** *(Default)*: `d^3` (matches OCASM's default `nonLinear2.png` ramp, concentrating scattering in denser fog)
+- **`NonLinear2`** *(Default)*: `d^3` (concentrates scattering in denser fog)
 - **`NonLinear3`**: `d^4` (scattering restricted to very dense/distant fog)
 - **`CustomTexture`**: Samples **`CustomFadeRampTexture`** (`UTexture2D`) horizontally at `(d, 0.5)` using its red channel.
 - **`CustomCurve`**: Evaluates **`CustomFadeRampCurve`** (`UCurveFloat`) over `[0, 1]` into a 256-entry GPU `StructuredBuffer<float>` LUT with linear interpolation.
+
+The three nonlinear presets are specific to this port. They differ from OCASM's original textures. See the [measured ramp comparison](docs/SSMS-audit.md#3-medium--unity-fade-ramp-comparison) when matching a Unity scene.
 
 ---
 
@@ -152,9 +165,9 @@ Run these in the UE Editor Output Log / console (`~`):
   - `2`: **Fade-Adjusted Depth** (Fog Mask after applying the active Fade Ramp)
   - `3`: **Scattering Blur Buffer** (final upsampled multiple-scattering light buffer)
 
-| Fog Mask (`r.SSMS.DebugView 1`) | Scattering Blur Buffer (`r.SSMS.DebugView 3`) |
-| :---: | :---: |
-| ![Debug Fog Mask](docs/images/05_debug_fog_mask.png) | ![Debug Scattering Buffer](docs/images/06_debug_scattering_buffer.png) |
+| Fog mask (`r.SSMS.DebugView 1`) | Fade ramp (`r.SSMS.DebugView 2`) | Normalized blur (`r.SSMS.DebugView 3`) |
+| :---: | :---: | :---: |
+| ![Debug fog mask](docs/images/05_debug_fog_mask.png) | ![Fade-adjusted mask](docs/images/07_debug_fade.png) | ![Debug scattering buffer](docs/images/06_debug_scattering_buffer.png) |
 
 ---
 
@@ -162,9 +175,10 @@ Run these in the UE Editor Output Log / console (`~`):
 
 - **Nothing changes when placing `ASSMSFogVolume`**:
   - Verify `bEnabled = true` on `USSMSFogComponent`, `r.SSMS.Enable` is `-1` or `1`, and the viewport's **Show -> Post Processing** and **Show -> Fog** flags are enabled.
+  - UE can suppress fog in orthographic editor views. For a diagnostic session, try `r.Editor.DisableFogInOrthoDebugViews 0` and `ShowFlag.Fog 1`. Restore `ShowFlag.Fog 2` and `r.Editor.DisableFogInOrthoDebugViews 1` afterwards.
 - **Strong lights vanish in dense fog instead of glowing**:
   - Lower `GlobalFog.MaxDensity` from `0.999` to `0.85–0.94`, increase emissive/light intensity, or switch `FadeRampPreset` from `NonLinear2` to `NonLinear1`.
 - **Fog looks too bright or dark under auto-exposure**:
   - SSMS scales `FogColor` by `View.PreExposure`. If your level uses extreme EV100 auto-exposure settings, adjust `FogColor` brightness or lock exposure in a `PostProcessVolume` while tuning.
 - **Screen-percentage / TSR mismatch**:
-  - SSMS maps post-process `SceneColor` viewport UVs through `ViewportUVToBufferUV` to sample `SceneDepthTexture`, so both pre-upscale (`BeforeDOF`/`AfterDOF`) and post-upscale (`BeforeBloom`) injection stages align cleanly with scene geometry.
+  - Compare `r.SSMS.DebugView 1` against geometry edges for each viewport. Use `BeforeBloom` to compare post-TSR behavior with the two pre-TSR stages.

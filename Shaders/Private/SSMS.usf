@@ -32,12 +32,20 @@ float4 ThresholdCurve;
 float4 PrefilterParams;
 float4 BlurTint;
 
-// x = SampleScale, y = BlurWeight
-float4 SampleScaleAndBlurWeight;
+// x = sample scale, y = normalized contribution of the coarser mip
+float2 SampleScaleAndBlend;
 
-// x = SampleScale, y = Radius, z = Intensity, w = FadePresetIndex
+// x = SampleScale, y = output gain, z = Intensity, w = FadePresetIndex
 float4 CombineParams;
 uint DebugViewMode;
+uint FadePresetIndex;
+
+float4 MaskDebugPS(noperspective float4 UVAndScreenPos : TEXCOORD0) : SV_Target0
+{
+	float Mask = FogMaskTexture.SampleLevel(FogMaskSampler, UVAndScreenPos.xy, 0).r;
+	float Value = AdjustFadeDepth(Mask, FadePresetIndex, FadeRampTexture, FadeRampSampler, FadeRampLUT);
+	return float4(Value.xxx, 1.0f);
+}
 
 float2 ClampInputUV(float2 UV)
 {
@@ -66,12 +74,12 @@ float3 DownsampleAntiFlickerFilter(float2 UV)
 	float3 S3 = InputTexture.SampleLevel(InputSampler, ClampInputUV(UV + D.xw), 0).rgb;
 	float3 S4 = InputTexture.SampleLevel(InputSampler, ClampInputUV(UV + D.zw), 0).rgb;
 
-	// Karis luma-weighted average (using brightness, matching OCASM/SSMS)
-	float W1 = 1.0f / (Brightness(S1) + 1.0f);
-	float W2 = 1.0f / (Brightness(S2) + 1.0f);
-	float W3 = 1.0f / (Brightness(S3) + 1.0f);
-	float W4 = 1.0f / (Brightness(S4) + 1.0f);
-	float InvWSum = 1.0f / max(W1 + W2 + W3 + W4, 1.0e-5f);
+	// Karis weights use scene-linear brightness. RGB stays pre-exposed.
+	float W1 = rcp(Brightness(S1) * View.OneOverPreExposure + 1.0f);
+	float W2 = rcp(Brightness(S2) * View.OneOverPreExposure + 1.0f);
+	float W3 = rcp(Brightness(S3) * View.OneOverPreExposure + 1.0f);
+	float W4 = rcp(Brightness(S4) * View.OneOverPreExposure + 1.0f);
+	float InvWSum = rcp(W1 + W2 + W3 + W4);
 
 	return (S1 * W1 + S2 * W2 + S3 * W3 + S4 * W4) * InvWSum;
 }
@@ -121,22 +129,22 @@ float4 PrefilterPS(noperspective float4 UVAndScreenPos : TEXCOORD0) : SV_Target0
 	float3 S2 = SafeHDR(InputTexture.SampleLevel(InputSampler, ClampInputUV(UV + D.xz), 0).rgb);
 	float3 S3 = SafeHDR(InputTexture.SampleLevel(InputSampler, ClampInputUV(UV - D.zy), 0).rgb);
 	float3 S4 = SafeHDR(InputTexture.SampleLevel(InputSampler, ClampInputUV(UV + D.zy), 0).rgb);
-	float3 M = Median(Median(S0, S1, S2), S3, S4);
+	float3 M = Median5(S0, S1, S2, S3, S4);
 #else
 	float3 M = SafeHDR(InputTexture.SampleLevel(InputSampler, UV, 0).rgb);
 #endif
 
-	float Br = Brightness(M);
+	float Br = Brightness(M) * View.OneOverPreExposure;
 	float Rq = clamp(Br - ThresholdCurve.x, 0.0f, ThresholdCurve.y);
 	Rq = ThresholdCurve.z * Rq * Rq;
 
-	M *= max(Rq, Br - ThresholdCurve.w) / max(Br, 1.0e-5f);
+	M *= ThresholdCurve.w > 0.0f ? saturate(max(Rq, Br - ThresholdCurve.w) / max(Br, 1.0e-10f)) : 1.0f;
 
 	float2 ViewportUV = (UVAndScreenPos.xy - Input_UVViewportMin) * Input_UVViewportSizeInverse;
 	float FogMask = FogMaskTexture.SampleLevel(FogMaskSampler, saturate(ViewportUV), 0).r;
 	float Depth = AdjustFadeDepth(FogMask, (uint)PrefilterParams.y, FadeRampTexture, FadeRampSampler, FadeRampLUT);
 
-	return float4(M * Depth * BlurTint.rgb, 1.0f);
+	return float4(SafeHDR(M * Depth * BlurTint.rgb), 1.0f);
 }
 
 float4 DownsamplePS(noperspective float4 UVAndScreenPos : TEXCOORD0) : SV_Target0
@@ -155,10 +163,8 @@ float4 UpsamplePS(noperspective float4 UVAndScreenPos : TEXCOORD0) : SV_Target0
 	float2 BaseUV = clamp(Base_UVViewportMin + ViewportUV * Base_UVViewportSize, Base_UVViewportBilinearMin, Base_UVViewportBilinearMax);
 
 	float3 Base = BaseTexture.SampleLevel(BaseSampler, BaseUV, 0).rgb;
-	float3 Blur = UpsampleFilter(UVAndScreenPos.xy, SampleScaleAndBlurWeight.x);
-
-	float BlurWeight = SampleScaleAndBlurWeight.y;
-	float3 Combined = (Base + Blur * (1.0f + BlurWeight)) / (1.0f + BlurWeight * 0.735f);
+	float3 Blur = UpsampleFilter(UVAndScreenPos.xy, SampleScaleAndBlend.x);
+	float3 Combined = lerp(Base, Blur, SampleScaleAndBlend.y);
 	return float4(Combined, 1.0f);
 }
 
@@ -173,21 +179,12 @@ float4 FinalCombinePS(noperspective float4 UVAndScreenPos : TEXCOORD0) : SV_Targ
 	float FogMask = FogMaskTexture.SampleLevel(FogMaskSampler, saturate(ViewportUV), 0).r;
 	float Depth = AdjustFadeDepth(FogMask, (uint)CombineParams.w, FadeRampTexture, FadeRampSampler, FadeRampLUT);
 
-	if (DebugViewMode == 1u)
-	{
-		return float4(FogMask.xxx, 1.0f);
-	}
-	if (DebugViewMode == 2u)
-	{
-		return float4(Depth.xxx, 1.0f);
-	}
 	if (DebugViewMode == 3u)
 	{
 		return float4(Blur, 1.0f);
 	}
 
-	float Radius = max(CombineParams.y, 1.0e-4f);
-	float Intensity = CombineParams.z;
-	float3 FinalRGB = lerp(Base.rgb, Blur * (1.0f / Radius), clamp(Depth, 0.0f, Intensity));
+	float3 Scattered = SafeHDR(Blur * CombineParams.y);
+	float3 FinalRGB = lerp(Base.rgb, Scattered, clamp(Depth, 0.0f, CombineParams.z));
 	return float4(FinalRGB, Base.a);
 }

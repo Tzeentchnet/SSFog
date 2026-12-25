@@ -9,7 +9,6 @@
 #include "SceneViewExtension.h"
 #include "SSMSFogComponent.h"
 #include "SSMSSceneViewExtension.h"
-#include "TextureResource.h"
 
 bool USSMSWorldSubsystem::DoesSupportWorldType(const EWorldType::Type WorldType) const
 {
@@ -80,15 +79,9 @@ bool USSMSWorldSubsystem::GetActiveRenderSettings(FSSMSRenderSettings& OutSettin
 	OutSettings.InjectionStage = BestComponent->InjectionStage;
 	OutSettings.GlobalFog = BestComponent->GlobalFog;
 	OutSettings.Scattering = BestComponent->Scattering;
-	OutSettings.FadeRampTextureResource = nullptr;
 	OutSettings.CustomCurveLUT.Reset();
 
-	if (OutSettings.Scattering.FadeRampPreset == ESSMSFadeRampPreset::CustomTexture &&
-		IsValid(OutSettings.Scattering.CustomFadeRampTexture))
-	{
-		OutSettings.FadeRampTextureResource = OutSettings.Scattering.CustomFadeRampTexture->GetResource();
-	}
-	else if (OutSettings.Scattering.FadeRampPreset == ESSMSFadeRampPreset::CustomCurve &&
+	if (OutSettings.Scattering.FadeRampPreset == ESSMSFadeRampPreset::CustomCurve &&
 		IsValid(OutSettings.Scattering.CustomFadeRampCurve))
 	{
 		OutSettings.CustomCurveLUT.SetNumUninitialized(FSSMSRenderSettings::CurveLUTSize);

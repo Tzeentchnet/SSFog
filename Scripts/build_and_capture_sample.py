@@ -1,16 +1,19 @@
 """
-Build the /SSMS/Maps/SSMSSample scene in UE 5.8 and capture comparison screenshots
-for Screen Space Multiple Scattering (SSMS).
+Capture the shipped /SSMS/Maps/SSMSSample scene in an unattended UE 5.8 editor.
+Pass -SSMSRebuildSample to overwrite sample materials and the map first.
+Pass -SSMSValidate for extra comparisons with engine bloom disabled.
 
 Run via UE 5.8 Editor:
-    UnrealEditor.exe <Project>.uproject -ExecCmds="py f:/GitHub/SSFog/Scripts/build_and_capture_sample.py" -Unattended -NoSplash -NoSound -ResX=1280 -ResY=720 -Windowed
+    UnrealEditor.exe <Project>.uproject /SSMS/Maps/SSMSSample -ExecCmds="py <script>" -Unattended -NoSplash -NoSound -ResX=1280 -ResY=720 -Windowed
 """
 
-import os
-import shutil
+from pathlib import Path
+import struct
+import time
+import uuid
 import unreal
 
-OUTPUT_DIR = r"E:\tests\SSMS_UE58_20261218\Screenshots"
+FLAGS = unreal.SystemLibrary.get_command_line().lower().split()
 MAP_PATH = "/SSMS/Maps/SSMSSample"
 MAT_FOLDER = "/SSMS/Materials"
 
@@ -405,7 +408,8 @@ def build_scene(stone_mat, beacon_instances):
 
     level_sub.pilot_level_actor(camera)
     level_sub.editor_set_game_view(True)
-    unreal.EditorLoadingAndSavingUtils.save_map(world, MAP_PATH)
+    if not unreal.EditorLoadingAndSavingUtils.save_map(world, MAP_PATH):
+        raise RuntimeError("Could not save regenerated SSMS map")
 
     return fog_comp, camera, world
 
@@ -442,6 +446,8 @@ def configure_flagship_ssms(fog_comp) -> None:
     sc.set_editor_property("soft_knee", 0.5)
     sc.set_editor_property("radius", 6.5)
     sc.set_editor_property("blur_weight", 3.5)
+    sc.set_editor_property("legacy_gain", False)
+    sc.set_editor_property("scattering_gain", 1.0)
     sc.set_editor_property("intensity", 0.85)
     sc.set_editor_property("high_quality", True)
     sc.set_editor_property("anti_flicker", True)
@@ -452,24 +458,17 @@ def configure_flagship_ssms(fog_comp) -> None:
     fog_comp.set_editor_property("scattering", sc)
 
 
-def apply_shot_preset(world, fog_comp, shot_name: str) -> None:
+def apply_shot_preset(world, fog_comp, camera, shot_name: str) -> None:
     configure_flagship_ssms(fog_comp)
-
+    exec_cmd(world, "r.SSMS.Enable -1")
+    exec_cmd(world, "r.SSMS.DebugView 0")
     if shot_name == "01_no_fog":
         exec_cmd(world, "r.SSMS.Enable 0")
-        exec_cmd(world, "r.SSMS.DebugView 0")
     elif shot_name == "02_global_fog_only":
-        exec_cmd(world, "r.SSMS.Enable -1")
-        exec_cmd(world, "r.SSMS.DebugView 0")
         sc = fog_comp.get_editor_property("scattering")
         sc.set_editor_property("enable_scattering", False)
         fog_comp.set_editor_property("scattering", sc)
-    elif shot_name == "03_fog_plus_ssms":
-        exec_cmd(world, "r.SSMS.Enable -1")
-        exec_cmd(world, "r.SSMS.DebugView 0")
     elif shot_name == "04_height_fog_plus_ssms":
-        exec_cmd(world, "r.SSMS.Enable -1")
-        exec_cmd(world, "r.SSMS.DebugView 0")
         gf = fog_comp.get_editor_property("global_fog")
         gf.set_editor_property("distance_fog", False)
         gf.set_editor_property("height_fog", True)
@@ -483,35 +482,119 @@ def apply_shot_preset(world, fog_comp, shot_name: str) -> None:
         )
         fog_comp.set_editor_property("global_fog", gf)
     elif shot_name == "05_debug_fog_mask":
-        exec_cmd(world, "r.SSMS.Enable -1")
         exec_cmd(world, "r.SSMS.DebugView 1")
     elif shot_name == "06_debug_scattering_buffer":
-        exec_cmd(world, "r.SSMS.Enable -1")
         exec_cmd(world, "r.SSMS.DebugView 3")
+    elif shot_name == "07_debug_fade":
+        exec_cmd(world, "r.SSMS.DebugView 2")
+    elif shot_name == "08_legacy":
+        sc = fog_comp.get_editor_property("scattering")
+        sc.set_editor_property("legacy_gain", True)
+        fog_comp.set_editor_property("scattering", sc)
+    elif shot_name in ("09_zero_intensity", "10_passthrough"):
+        sc = fog_comp.get_editor_property("scattering")
+        sc.set_editor_property("intensity", 0.0)
+        fog_comp.set_editor_property("scattering", sc)
+        if shot_name == "10_passthrough":
+            gf = fog_comp.get_editor_property("global_fog")
+            gf.set_editor_property("apply_global_fog", False)
+            fog_comp.set_editor_property("global_fog", gf)
+    elif shot_name in ("11_before_dof", "12_after_dof", "17_offset_after_dof", "18_offset_fog_only"):
+        stage = "BEFORE_DOF" if shot_name == "11_before_dof" else "AFTER_DOF"
+        fog_comp.set_editor_property("injection_stage", getattr(get_enum("SSMSInjectionStage"), stage))
+        if shot_name.startswith(("17_", "18_")):
+            # UE doubles the internal buffer and places the single view at an offset on both axes.
+            exec_cmd(world, "r.Test.ViewRectOffset 5")
+        if shot_name == "18_offset_fog_only":
+            sc = fog_comp.get_editor_property("scattering")
+            sc.set_editor_property("enable_scattering", False)
+            fog_comp.set_editor_property("scattering", sc)
+    elif shot_name == "13_half_res":
+        sc = fog_comp.get_editor_property("scattering")
+        sc.set_editor_property("high_quality", False)
+        fog_comp.set_editor_property("scattering", sc)
+    elif shot_name in ("14_white_texture", "15_empty_curve"):
+        sc = fog_comp.get_editor_property("scattering")
+        presets = get_enum("SSMSFadeRampPreset")
+        if shot_name == "14_white_texture":
+            white = unreal.EditorAssetLibrary.load_asset("/Engine/EngineResources/WhiteSquareTexture")
+            if not white:
+                raise RuntimeError("Could not load white test texture")
+            sc.set_editor_property("custom_fade_ramp_texture", white)
+            sc.set_editor_property("fade_ramp_preset", presets.CUSTOM_TEXTURE)
+        else:
+            sc.set_editor_property("custom_fade_ramp_curve", unreal.CurveFloat())
+            sc.set_editor_property("fade_ramp_preset", presets.CUSTOM_CURVE)
+        fog_comp.set_editor_property("scattering", sc)
+        exec_cmd(world, "r.SSMS.DebugView 2")
+    elif shot_name == "16_native_mask":
+        gf = fog_comp.get_editor_property("global_fog")
+        gf.set_editor_property("apply_global_fog", False)
+        fog_comp.set_editor_property("global_fog", gf)
+        sc = fog_comp.get_editor_property("scattering")
+        sc.set_editor_property("anti_flicker", False)
+        fog_comp.set_editor_property("scattering", sc)
+    elif shot_name == "19_ortho_wall":
+        # The flat face of this temporary wall is 20 m ahead across the entire view.
+        exec_cmd(world, "r.Test.ViewRectOffset 0")
+        exec_cmd(world, "r.Editor.DisableFogInOrthoDebugViews 0")
+        exec_cmd(world, "ShowFlag.Fog 1")
+        exec_cmd(world, "ShowFlag.PostProcessing 1")
+        exec_cmd(world, "ShowFlag.Vignette 0")
+        exec_cmd(world, "r.SSMS.Enable 1")
+        actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+        spawn_mesh(actors, unreal.EditorAssetLibrary.load_asset("/Engine/BasicShapes/Cube.Cube"),
+                   unreal.EditorAssetLibrary.load_asset(MAT_FOLDER + "/M_SSMS_DarkStone"),
+                   unreal.Vector(-3950, 0, 5000), unreal.Vector(1, 60, 60))
+        camera.set_actor_location(unreal.Vector(-6000, 0, 5000), False, True)
+        camera.set_actor_rotation(unreal.Rotator(pitch=0, yaw=0, roll=0), False)
+        lens = camera.camera_component
+        lens.set_projection_mode(unreal.CameraProjectionMode.ORTHOGRAPHIC)
+        lens.set_ortho_width(4000.0)
+        lens.set_editor_property("auto_calculate_ortho_planes", False)
+        lens.set_ortho_near_clip_plane(0.0)
+        lens.set_ortho_far_clip_plane(10000.0)
+        gf = fog_comp.get_editor_property("global_fog")
+        gf.set_editor_property("height_fog", False)
+        gf.set_editor_property("use_radial_distance", True)
+        gf.set_editor_property("fog_mode", get_enum("SSMSFogMode").LINEAR)
+        gf.set_editor_property("start_distance", 0.0)
+        gf.set_editor_property("fog_start", 0.0)
+        gf.set_editor_property("fog_end", 4000.0)
+        fog_comp.set_editor_property("global_fog", gf)
+        exec_cmd(world, "r.SSMS.DebugView 1")
 
 
-def ensure_output_paths(shots) -> None:
-    saved_shots_dir = os.path.join(
-        unreal.Paths.project_saved_dir(), "Screenshots", "WindowsEditor"
-    )
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-    for shot in shots:
-        target = os.path.join(OUTPUT_DIR, f"{shot}.png")
-        if os.path.exists(target):
-            continue
-        # Fallback: copy from Saved/Screenshots if UE normalized the filename
-        candidate = os.path.join(saved_shots_dir, f"{shot}.png")
-        if os.path.exists(candidate):
-            shutil.copy2(candidate, target)
+def complete_png(path: Path) -> bool:
+    # The screenshot task can finish before the asynchronous file write.
+    try:
+        with path.open("rb") as image:
+            header = image.read(24)
+            if len(header) < 24:
+                return False
+            if header[:8] != b"\x89PNG\r\n\x1a\n" or struct.unpack(">II", header[16:]) != (1280, 720):
+                raise ValueError(f"Unexpected screenshot format or dimensions: {path}")
+            image.seek(-12, 2)
+            return image.read() == b"\x00\x00\x00\x00IEND\xaeB`\x82"
+    except (FileNotFoundError, PermissionError):
+        return False
 
 
 def run():
     global _tick_handle
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-
-    log("Building SSMS sample materials and level...")
-    stone_mat, beacon_instances = build_materials()
-    fog_comp, camera, world = build_scene(stone_mat, beacon_instances)
+    saved = Path(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir()))
+    output = saved / "Screenshots" / "SSMS" / uuid.uuid4().hex
+    output.mkdir(parents=True)
+    if "-ssmsrebuildsample" in FLAGS:
+        log("Regenerating SSMS materials and level...")
+        fog_comp, camera, world = build_scene(*build_materials())
+    else:
+        world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+        if world.get_path_name().split(".")[0] != MAP_PATH:
+            raise RuntimeError(f"Open {MAP_PATH} on the command line to capture without regenerating")
+        actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors()
+        camera = next(a for a in actors if a.get_actor_label() == "SSMS_MainCamera")
+        fog_comp = next(a for a in actors if isinstance(a, unreal.SSMSFogVolume)).get_editor_property("fog_component")
 
     level_sub = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
 
@@ -522,7 +605,16 @@ def run():
         "04_height_fog_plus_ssms",
         "05_debug_fog_mask",
         "06_debug_scattering_buffer",
+        "07_debug_fade",
     ]
+    if "-ssmsvalidate" in FLAGS:
+        exec_cmd(world, "r.BloomQuality 0")
+        exec_cmd(world, "r.AntiAliasingMethod 4")
+        exec_cmd(world, "r.Test.ViewRectOffset 0")
+        shots.extend(["08_legacy", "09_zero_intensity", "10_passthrough",
+                      "11_before_dof", "12_after_dof", "13_half_res",
+                      "14_white_texture", "15_empty_curve", "16_native_mask",
+                      "17_offset_after_dof", "18_offset_fog_only", "19_ortho_wall"])
 
     state = {
         "phase": "warmup",
@@ -550,7 +642,7 @@ def run():
                     return
                 shot_name = shots[state["shot_index"]]
                 log(f"Preparing shot: {shot_name}")
-                apply_shot_preset(world, fog_comp, shot_name)
+                apply_shot_preset(world, fog_comp, camera, shot_name)
                 level_sub.editor_invalidate_viewports()
                 state["settle_ticks"] = 0
                 state["phase"] = "settle"
@@ -559,8 +651,10 @@ def run():
             if state["phase"] == "settle":
                 state["settle_ticks"] += 1
                 if state["settle_ticks"] >= 15:
+                    # Loading can pump Slate recursively before take_high_res_screenshot returns.
+                    state["phase"] = "requesting"
                     shot_name = shots[state["shot_index"]]
-                    out_file = os.path.join(OUTPUT_DIR, f"{shot_name}.png")
+                    out_file = str(output / f"{shot_name}.png")
                     log(f"Capturing screenshot to {out_file}")
                     state["task"] = unreal.AutomationLibrary.take_high_res_screenshot(
                         1280,
@@ -574,12 +668,18 @@ def run():
                         delay=0.35,
                         force_game_view=True,
                     )
+                    state["deadline"] = time.monotonic() + 90
                     state["phase"] = "wait_task"
                 return
 
             if state["phase"] == "wait_task":
                 task = state["task"]
-                if task is None or not task.is_valid_task() or task.is_task_done():
+                path = output / (shots[state["shot_index"]] + ".png")
+                if task is None or not task.is_valid_task():
+                    raise RuntimeError(f"Invalid screenshot task for {path}")
+                if time.monotonic() > state["deadline"]:
+                    raise TimeoutError(f"Screenshot did not complete: {path}")
+                if task.is_task_done() and complete_png(path):
                     state["shot_index"] += 1
                     state["phase"] = "setup_shot"
                 return
@@ -589,12 +689,9 @@ def run():
                     unreal.unregister_slate_post_tick_callback(_tick_handle)
                     _tick_handle = None
 
-                configure_flagship_ssms(fog_comp)
-                exec_cmd(world, "r.SSMS.Enable -1")
-                exec_cmd(world, "r.SSMS.DebugView 0")
-                unreal.EditorLoadingAndSavingUtils.save_map(world, MAP_PATH)
-                ensure_output_paths(shots)
-                log("All screenshots captured and sample map saved. Exiting editor.")
+                if not all(complete_png(output / f"{shot}.png") for shot in shots):
+                    raise RuntimeError("Incomplete SSMS screenshot set")
+                log(f"Verified {len(shots)} screenshots in {output}")
                 unreal.SystemLibrary.quit_editor()
         except Exception as exc:
             import traceback
@@ -610,6 +707,8 @@ def run():
     _tick_handle = unreal.register_slate_post_tick_callback(on_tick)
 
 
+if __name__ == "__main__" and "-unattended" not in FLAGS:
+    raise RuntimeError("Run the capture script in a separate -Unattended editor. It exits after capture.")
 if __name__ == "__main__":
     try:
         run()

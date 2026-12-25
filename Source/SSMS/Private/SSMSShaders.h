@@ -18,8 +18,9 @@ public:
 
 	class FDistanceFog : SHADER_PERMUTATION_BOOL("SSMS_DISTANCE_FOG");
 	class FHeightFog : SHADER_PERMUTATION_BOOL("SSMS_HEIGHT_FOG");
-	class FApplyFogToScene : SHADER_PERMUTATION_BOOL("SSMS_APPLY_FOG_TO_SCENE");
-	using FPermutationDomain = TShaderPermutationDomain<FDistanceFog, FHeightFog, FApplyFogToScene>;
+	enum EOutput { MaskOnly, ColorAndMask, ColorOnly };
+	class FOutput : SHADER_PERMUTATION_INT("SSMS_FOG_OUTPUT", 3);
+	using FPermutationDomain = TShaderPermutationDomain<FDistanceFog, FHeightFog, FOutput>;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
@@ -39,6 +40,28 @@ public:
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters);
 };
 
+class FSSMSMaskDebugPS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FSSMSMaskDebugPS);
+	SHADER_USE_PARAMETER_STRUCT(FSSMSMaskDebugPS, FGlobalShader);
+
+	class FFadeRampMode : SHADER_PERMUTATION_INT("SSMS_FADE_RAMP_MODE", 3);
+	using FPermutationDomain = TShaderPermutationDomain<FFadeRampMode>;
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, FogMaskTexture)
+		SHADER_PARAMETER_SAMPLER(SamplerState, FogMaskSampler)
+		SHADER_PARAMETER_TEXTURE(Texture2D, FadeRampTexture)
+		SHADER_PARAMETER_SAMPLER(SamplerState, FadeRampSampler)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float>, FadeRampLUT)
+		SHADER_PARAMETER(uint32, FadePresetIndex)
+		RENDER_TARGET_BINDING_SLOTS()
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters);
+};
+
 class FSSMSPrefilterPS : public FGlobalShader
 {
 public:
@@ -50,6 +73,7 @@ public:
 	using FPermutationDomain = TShaderPermutationDomain<FAntiFlicker, FFadeRampMode>;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, InputTexture)
 		SHADER_PARAMETER_SAMPLER(SamplerState, InputSampler)
 		SHADER_PARAMETER_STRUCT(FScreenPassTextureViewportParameters, Input)
@@ -77,6 +101,7 @@ public:
 	using FPermutationDomain = TShaderPermutationDomain<FAntiFlicker>;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, InputTexture)
 		SHADER_PARAMETER_SAMPLER(SamplerState, InputSampler)
 		SHADER_PARAMETER_STRUCT(FScreenPassTextureViewportParameters, Input)
@@ -102,7 +127,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, BaseTexture)
 		SHADER_PARAMETER_SAMPLER(SamplerState, BaseSampler)
 		SHADER_PARAMETER_STRUCT(FScreenPassTextureViewportParameters, Base)
-		SHADER_PARAMETER(FVector4f, SampleScaleAndBlurWeight)
+		SHADER_PARAMETER(FVector2f, SampleScaleAndBlend)
 		RENDER_TARGET_BINDING_SLOTS()
 	END_SHADER_PARAMETER_STRUCT()
 

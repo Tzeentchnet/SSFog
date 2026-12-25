@@ -11,6 +11,19 @@ USSMSFogComponent::USSMSFogComponent()
 	PrimaryComponentTick.bCanEverTick = false;
 }
 
+#if WITH_EDITOR
+void USSMSFogComponent::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent)
+{
+	const FName Changed = PropertyChangedEvent.GetPropertyName();
+	if (Changed == GET_MEMBER_NAME_CHECKED(FSSMSGlobalFogSettings, FogStart) ||
+		Changed == GET_MEMBER_NAME_CHECKED(FSSMSGlobalFogSettings, FogEnd))
+	{
+		GlobalFog.FogEnd = FMath::Max(GlobalFog.FogStart, GlobalFog.FogEnd);
+	}
+	Super::PostEditChangeProperty(PropertyChangedEvent);
+}
+#endif
+
 void USSMSFogComponent::OnRegister()
 {
 	Super::OnRegister();

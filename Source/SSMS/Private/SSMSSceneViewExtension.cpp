@@ -3,6 +3,7 @@
 
 #include "SSMSSceneViewExtension.h"
 
+#include "Engine/Texture2D.h"
 #include "GlobalRenderResources.h"
 #include "GlobalShader.h"
 #include "HAL/IConsoleManager.h"
@@ -11,9 +12,11 @@
 #include "RenderGraphUtils.h"
 #include "RenderingThread.h"
 #include "RHIStaticStates.h"
+#include "RHITextureReference.h"
 #include "SceneTexturesConfig.h"
 #include "SceneView.h"
 #include "ScreenPass.h"
+#include "SSMSRenderMath.h"
 #include "SSMSShaders.h"
 #include "SSMSWorldSubsystem.h"
 #include "TextureResource.h"
@@ -55,21 +58,20 @@ namespace
 
 	int32 ResolveFadeRampMode(
 		const FSSMSRenderSettings& Settings,
+		FRHITexture* Texture,
 		int32& OutAnalyticPresetIndex,
 		FRHITexture*& OutFadeRampTextureRHI,
 		TConstArrayView<float>& OutCurveLUTView)
 	{
-		static const float DummyLUTElement = 0.0f;
-		OutCurveLUTView = TConstArrayView<float>(&DummyLUTElement, 1);
 		OutFadeRampTextureRHI = GBlackTexture->TextureRHI.GetReference();
 		OutAnalyticPresetIndex = static_cast<int32>(ESSMSFadeRampPreset::NonLinear2);
 
 		switch (Settings.Scattering.FadeRampPreset)
 		{
 		case ESSMSFadeRampPreset::CustomTexture:
-			if (Settings.FadeRampTextureResource != nullptr && Settings.FadeRampTextureResource->TextureRHI.IsValid())
+			if (Texture)
 			{
-				OutFadeRampTextureRHI = Settings.FadeRampTextureResource->TextureRHI.GetReference();
+				OutFadeRampTextureRHI = Texture;
 				return 1;
 			}
 			return 0;
@@ -121,13 +123,24 @@ void FSSMSSceneViewExtension::BeginRenderViewFamily(FSceneViewFamily& InViewFami
 		}
 	}
 
+	// Resolve the stable reference in queue order, before any subsequent texture release.
+	// The cached snapshot retains only an RHI handle and value data.
+	FTextureReference* Ramp = nullptr;
+	if (Snapshot.Scattering.FadeRampPreset == ESSMSFadeRampPreset::CustomTexture &&
+		IsValid(Snapshot.Scattering.CustomFadeRampTexture))
+	{
+		Ramp = &Snapshot.Scattering.CustomFadeRampTexture->TextureReference;
+	}
+	Snapshot.Scattering.CustomFadeRampTexture = nullptr;
+	Snapshot.Scattering.CustomFadeRampCurve = nullptr;
 	ENQUEUE_RENDER_COMMAND(UpdateSSMSRenderSettings)(
-		[WeakThis = AsWeak(), MovedSnapshot = MoveTemp(Snapshot)](FRHICommandListImmediate& RHICmdList) mutable
+		[WeakThis = AsWeak(), Ramp, MovedSnapshot = MoveTemp(Snapshot)](FRHICommandListImmediate& RHICmdList) mutable
 		{
 			TSharedPtr<FSSMSSceneViewExtension, ESPMode::ThreadSafe> Pinned =
 				StaticCastWeakPtr<FSSMSSceneViewExtension>(WeakThis).Pin();
 			if (Pinned.IsValid())
 			{
+				Pinned->FadeRampTexture_RenderThread = Ramp ? Ramp->TextureReferenceRHI.GetReference() : nullptr;
 				Pinned->CachedRenderSettings_RenderThread = MoveTemp(MovedSnapshot);
 			}
 		});
@@ -171,7 +184,12 @@ FScreenPassTexture FSSMSSceneViewExtension::RenderSSMS_RenderThread(
 	const FSSMSGlobalFogSettings& Fog = CachedRenderSettings_RenderThread.GlobalFog;
 	const FSSMSScatteringSettings& Scattering = CachedRenderSettings_RenderThread.Scattering;
 
-	if (!Fog.bDistanceFog && !Fog.bHeightFog)
+	const int32 DebugValue = CVarSSMSDebugView.GetValueOnRenderThread();
+	const uint32 DebugViewMode = DebugValue >= 1 && DebugValue <= 3 ? DebugValue : 0;
+	const bool bMaskDebug = DebugViewMode == 1 || DebugViewMode == 2;
+	const bool bApplyFog = Fog.bApplyGlobalFog && !bMaskDebug;
+	const bool bFogOnly = DebugViewMode == 0 && (!Scattering.bEnableScattering || Scattering.Intensity <= 0.0f);
+	if ((!Fog.bDistanceFog && !Fog.bHeightFog) || (bFogOnly && !bApplyFog))
 	{
 		return Inputs.ReturnUntouchedSceneColorForPostProcessing(GraphBuilder);
 	}
@@ -194,19 +212,27 @@ FScreenPassTexture FSSMSSceneViewExtension::RenderSSMS_RenderThread(
 	FRHISamplerState* BilinearClampSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 	const FScreenPassViewInfo ScreenPassViewInfo(View);
 
+	// Only the intermediate buffers use local UVs. Preserve offset views for DOF and TSR.
+	FScreenPassRenderTarget FinalOutput = Inputs.OverrideOutput;
+	if (!FinalOutput.IsValid())
+	{
+		FinalOutput = FScreenPassRenderTarget::CreateFromInput(
+			GraphBuilder, SceneColor, View.GetOverwriteLoadAction(), TEXT("SSMS.Output"));
+	}
+
 	// -------------------------------------------------------------------------
 	// Pass 1: SSMS Global Fog + Optical Fog Mask
 	// -------------------------------------------------------------------------
-	FRDGTextureDesc FogMaskDesc = FRDGTextureDesc::Create2D(
-		ViewSize,
-		PF_R16F,
-		FClearValueBinding::Black,
-		TexCreate_ShaderResource | TexCreate_RenderTargetable);
-	FRDGTextureRef FogMaskTexture = GraphBuilder.CreateTexture(FogMaskDesc, TEXT("SSMS.FogMask"));
-	const FScreenPassRenderTarget FogMaskRT(FogMaskTexture, FIntRect(FIntPoint::ZeroValue, ViewSize), ERenderTargetLoadAction::ENoAction);
+	FScreenPassRenderTarget FogMaskRT;
+	if (!bFogOnly)
+	{
+		const FRDGTextureDesc Desc = FRDGTextureDesc::Create2D(
+			ViewSize, PF_R16F, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_RenderTargetable);
+		FogMaskRT = FScreenPassRenderTarget(GraphBuilder.CreateTexture(Desc, TEXT("SSMS.FogMask")), ERenderTargetLoadAction::ENoAction);
+	}
 
 	FScreenPassTexture BaseSceneColor = SceneColor;
-	if (Fog.bApplyGlobalFog)
+	if (bApplyFog && !bFogOnly)
 	{
 		FRDGTextureDesc FoggedColorDesc = FRDGTextureDesc::Create2D(
 			ViewSize,
@@ -220,23 +246,8 @@ FScreenPassTexture FSSMSSceneViewExtension::RenderSSMS_RenderThread(
 	{
 		// Compute FdotC in double precision (UE Z-up, centimeters -> meters) for LWC safety.
 		const double ViewOriginZ = View.ViewMatrices.GetViewOrigin().Z;
-		const float HeightMeters = Fog.Height * 0.01f;
 		const float FdotC = static_cast<float>((ViewOriginZ - static_cast<double>(Fog.Height)) * 0.01);
-		const float ParamK = (FdotC <= 0.0f) ? 1.0f : 0.0f;
-		const float ExcludeFarDepth = Fog.bExcludeFarPixels ? 1.0f : 2.0f;
 		const float StartDistMeters = FMath::Max(Fog.StartDistance, 0.0f) * 0.01f;
-
-		const float FogStartMeters = FMath::Max(Fog.FogStart, 0.0f) * 0.01f;
-		const float FogEndMeters = FMath::Max(Fog.FogEnd, 0.0f) * 0.01f;
-		const bool bLinear = (Fog.FogMode == ESSMSFogMode::Linear);
-		const float Diff = bLinear ? (FogEndMeters - FogStartMeters) : 0.0f;
-		const float InvDiff = (FMath::Abs(Diff) > 0.0001f) ? (1.0f / Diff) : 0.0f;
-
-		FVector4f SceneFogParams;
-		SceneFogParams.X = Fog.FogDensity * 1.2011224087f; // density / sqrt(ln(2)) for Exp2
-		SceneFogParams.Y = Fog.FogDensity * 1.4426950408f; // density / ln(2) for Exp
-		SceneFogParams.Z = bLinear ? -InvDiff : 0.0f;
-		SceneFogParams.W = bLinear ? (FogEndMeters * InvDiff) : 0.0f;
 
 		FSSMSGlobalFogPS::FParameters* PassParameters = GraphBuilder.AllocParameters<FSSMSGlobalFogPS::FParameters>();
 		PassParameters->View = View.ViewUniformBuffer;
@@ -244,14 +255,18 @@ FScreenPassTexture FSSMSSceneViewExtension::RenderSSMS_RenderThread(
 		PassParameters->SceneColorTexture = SceneColor.Texture;
 		PassParameters->SceneColorSampler = BilinearClampSampler;
 		PassParameters->SceneColorViewport = GetScreenPassTextureViewportParameters(FScreenPassTextureViewport(SceneColor));
-		PassParameters->HeightParams = FVector4f(HeightMeters, FdotC, ParamK, Fog.HeightDensity * 0.5f);
-		PassParameters->DistanceParams = FVector4f(-StartDistMeters, ExcludeFarDepth, 0.0f, 0.0f);
-		PassParameters->SceneFogParams = SceneFogParams;
+		PassParameters->HeightParams = FVector4f(FdotC, FMath::Clamp(Fog.HeightDensity, 0.001f, 100.0f) * 0.5f, 0, 0);
+		PassParameters->DistanceParams = FVector4f(-StartDistMeters, Fog.bExcludeFarPixels ? 1.0f : 0.0f, 0, 0);
+		PassParameters->SceneFogParams = SSMS::FogParameters(Fog.FogDensity, Fog.FogStart, Fog.FogEnd);
 		PassParameters->SceneFogMode = FIntVector4(static_cast<int32>(Fog.FogMode) + 1, Fog.bUseRadialDistance ? 1 : 0, 0, 0);
 		PassParameters->FogColorAndMaxDensity = FVector4f(Fog.FogColor.R, Fog.FogColor.G, Fog.FogColor.B, FMath::Clamp(Fog.MaxDensity, 0.0f, 1.0f));
 		PassParameters->FogTintAndEnergyLoss = FVector4f(Fog.FogTint.R, Fog.FogTint.G, Fog.FogTint.B, FMath::Clamp(Fog.EnergyLoss, 0.0f, 100.0f));
 
-		if (Fog.bApplyGlobalFog)
+		if (bFogOnly)
+		{
+			PassParameters->RenderTargets[0] = FinalOutput.GetRenderTargetBinding();
+		}
+		else if (bApplyFog)
 		{
 			const FScreenPassRenderTarget FoggedColorRT(BaseSceneColor, ERenderTargetLoadAction::ENoAction);
 			PassParameters->RenderTargets[0] = FoggedColorRT.GetRenderTargetBinding();
@@ -265,7 +280,8 @@ FScreenPassTexture FSSMSSceneViewExtension::RenderSSMS_RenderThread(
 		FSSMSGlobalFogPS::FPermutationDomain PermutationVector;
 		PermutationVector.Set<FSSMSGlobalFogPS::FDistanceFog>(Fog.bDistanceFog);
 		PermutationVector.Set<FSSMSGlobalFogPS::FHeightFog>(Fog.bHeightFog);
-		PermutationVector.Set<FSSMSGlobalFogPS::FApplyFogToScene>(Fog.bApplyGlobalFog);
+		PermutationVector.Set<FSSMSGlobalFogPS::FOutput>(bFogOnly ? FSSMSGlobalFogPS::ColorOnly :
+			(bApplyFog ? FSSMSGlobalFogPS::ColorAndMask : FSSMSGlobalFogPS::MaskOnly));
 
 		TShaderMapRef<FSSMSGlobalFogPS> PixelShader(ShaderMap, PermutationVector);
 
@@ -273,22 +289,16 @@ FScreenPassTexture FSSMSSceneViewExtension::RenderSSMS_RenderThread(
 			GraphBuilder,
 			RDG_EVENT_NAME("SSMS.GlobalFog"),
 			ScreenPassViewInfo,
-			FScreenPassTextureViewport(FogMaskRT),
+			FScreenPassTextureViewport(bFogOnly ? FinalOutput : FogMaskRT),
 			FScreenPassTextureViewport(SceneColor),
 			VertexShader,
 			PixelShader,
 			PassParameters);
 	}
 
-	const uint32 DebugViewMode = static_cast<uint32>(FMath::Max(CVarSSMSDebugView.GetValueOnRenderThread(), 0));
-	if (!Scattering.bEnableScattering && DebugViewMode == 0u)
+	if (bFogOnly)
 	{
-		if (Inputs.OverrideOutput.IsValid())
-		{
-			AddDrawTexturePass(GraphBuilder, ScreenPassViewInfo, BaseSceneColor, Inputs.OverrideOutput);
-			return Inputs.OverrideOutput;
-		}
-		return BaseSceneColor;
+		return FinalOutput;
 	}
 
 	// -------------------------------------------------------------------------
@@ -309,16 +319,43 @@ FScreenPassTexture FSSMSSceneViewExtension::RenderSSMS_RenderThread(
 	const float SampleScale = 0.5f + LogH - static_cast<float>(LogHI);
 
 	int32 FadePresetIndex = 0;
-	FRHITexture* FadeRampTextureRHI = nullptr;
+	FRHITexture* FadeRampTextureRHI = GBlackTexture->TextureRHI.GetReference();
 	TConstArrayView<float> CurveLUTView;
-	const int32 FadeRampMode = ResolveFadeRampMode(
+	const int32 FadeRampMode = DebugViewMode == 1 ? 0 : ResolveFadeRampMode(
 		CachedRenderSettings_RenderThread,
+		FadeRampTexture_RenderThread.GetReference(),
 		FadePresetIndex,
 		FadeRampTextureRHI,
 		CurveLUTView);
 
-	FRDGBufferRef FadeRampLUTBuffer = CreateStructuredBuffer(GraphBuilder, TEXT("SSMS.FadeRampLUT"), CurveLUTView);
-	FRDGBufferSRVRef FadeRampLUTSRV = GraphBuilder.CreateSRV(FadeRampLUTBuffer);
+	FRDGBufferSRVRef FadeRampLUTSRV = nullptr;
+	if (FadeRampMode == 2)
+	{
+		FadeRampLUTSRV = GraphBuilder.CreateSRV(CreateStructuredBuffer(GraphBuilder, TEXT("SSMS.FadeRampLUT"), CurveLUTView));
+	}
+	const auto BindMaskAndRamp = [&](auto* Parameters)
+	{
+		Parameters->FogMaskTexture = FogMaskRT.Texture;
+		Parameters->FogMaskSampler = BilinearClampSampler;
+		Parameters->FadeRampTexture = FadeRampTextureRHI;
+		Parameters->FadeRampSampler = BilinearClampSampler;
+		Parameters->FadeRampLUT = FadeRampLUTSRV;
+	};
+
+	if (bMaskDebug)
+	{
+		auto* Parameters = GraphBuilder.AllocParameters<FSSMSMaskDebugPS::FParameters>();
+		BindMaskAndRamp(Parameters);
+		Parameters->FadePresetIndex = FadePresetIndex;
+		Parameters->RenderTargets[0] = FinalOutput.GetRenderTargetBinding();
+		FSSMSMaskDebugPS::FPermutationDomain Permutation;
+		Permutation.Set<FSSMSMaskDebugPS::FFadeRampMode>(FadeRampMode);
+		TShaderMapRef<FSSMSMaskDebugPS> PixelShader(ShaderMap, Permutation);
+		AddDrawScreenPass(GraphBuilder, RDG_EVENT_NAME("SSMS.MaskDebug"), ScreenPassViewInfo,
+			FScreenPassTextureViewport(FinalOutput), FScreenPassTextureViewport(FogMaskRT),
+			VertexShader, PixelShader, Parameters);
+		return FinalOutput;
+	}
 
 	// 2A. Prefilter Pass
 	FScreenPassTexture Prefiltered;
@@ -338,14 +375,11 @@ FScreenPassTexture FSSMSSceneViewExtension::RenderSSMS_RenderThread(
 		const float PrefilterOffset = (!Scattering.bHighQuality && Scattering.bAntiFlicker) ? -0.5f : 0.0f;
 
 		FSSMSPrefilterPS::FParameters* PassParameters = GraphBuilder.AllocParameters<FSSMSPrefilterPS::FParameters>();
+		PassParameters->View = View.ViewUniformBuffer;
 		PassParameters->InputTexture = BaseSceneColor.Texture;
 		PassParameters->InputSampler = BilinearClampSampler;
 		PassParameters->Input = GetScreenPassTextureViewportParameters(FScreenPassTextureViewport(BaseSceneColor));
-		PassParameters->FogMaskTexture = FogMaskTexture;
-		PassParameters->FogMaskSampler = BilinearClampSampler;
-		PassParameters->FadeRampTexture = FadeRampTextureRHI;
-		PassParameters->FadeRampSampler = BilinearClampSampler;
-		PassParameters->FadeRampLUT = FadeRampLUTSRV;
+		BindMaskAndRamp(PassParameters);
 		PassParameters->ThresholdCurve = FVector4f(LinearThreshold - Knee, Knee * 2.0f, 0.25f / Knee, LinearThreshold);
 		PassParameters->PrefilterParams = FVector4f(PrefilterOffset, static_cast<float>(FadePresetIndex), 0.0f, 0.0f);
 		PassParameters->BlurTint = FVector4f(Scattering.BlurTint.R, Scattering.BlurTint.G, Scattering.BlurTint.B, Scattering.BlurTint.A);
@@ -391,6 +425,7 @@ FScreenPassTexture FSSMSSceneViewExtension::RenderSSMS_RenderThread(
 		const FScreenPassRenderTarget MipRT(MipTexture, FIntRect(FIntPoint::ZeroValue, MipSize), ERenderTargetLoadAction::ENoAction);
 
 		FSSMSDownsamplePS::FParameters* PassParameters = GraphBuilder.AllocParameters<FSSMSDownsamplePS::FParameters>();
+		PassParameters->View = View.ViewUniformBuffer;
 		PassParameters->InputTexture = Last.Texture;
 		PassParameters->InputSampler = BilinearClampSampler;
 		PassParameters->Input = GetScreenPassTextureViewportParameters(FScreenPassTextureViewport(Last));
@@ -416,6 +451,8 @@ FScreenPassTexture FSSMSSceneViewExtension::RenderSSMS_RenderThread(
 
 	// 2C. Upsample & Combine Loop
 	const int32 ActualIterations = BlurBuffer1.Num();
+	const float BlurWeight = FMath::Clamp(Scattering.BlurWeight, 0.1f, 100.0f);
+	SSMS::FPyramidBlend Blend;
 	for (int32 Level = ActualIterations - 2; Level >= 0; --Level)
 	{
 		const FScreenPassTexture& BaseTex = BlurBuffer1[Level];
@@ -436,7 +473,7 @@ FScreenPassTexture FSSMSSceneViewExtension::RenderSSMS_RenderThread(
 		PassParameters->BaseTexture = BaseTex.Texture;
 		PassParameters->BaseSampler = BilinearClampSampler;
 		PassParameters->Base = GetScreenPassTextureViewportParameters(FScreenPassTextureViewport(BaseTex));
-		PassParameters->SampleScaleAndBlurWeight = FVector4f(SampleScale, FMath::Clamp(Scattering.BlurWeight, 0.1f, 100.0f), 0.0f, 0.0f);
+		PassParameters->SampleScaleAndBlend = FVector2f(SampleScale, Blend.AddFinerLevel(BlurWeight));
 		PassParameters->RenderTargets[0] = UpsampleRT.GetRenderTargetBinding();
 
 		FSSMSUpsamplePS::FPermutationDomain PermutationVector;
@@ -457,16 +494,6 @@ FScreenPassTexture FSSMSSceneViewExtension::RenderSSMS_RenderThread(
 	}
 
 	// 2D. Final Combine Pass
-	FScreenPassRenderTarget FinalOutput = Inputs.OverrideOutput;
-	if (!FinalOutput.IsValid())
-	{
-		FinalOutput = FScreenPassRenderTarget::CreateFromInput(
-			GraphBuilder,
-			BaseSceneColor,
-			View.GetOverwriteLoadAction(),
-			TEXT("SSMS.Output"));
-	}
-
 	{
 		FSSMSFinalCombinePS::FParameters* PassParameters = GraphBuilder.AllocParameters<FSSMSFinalCombinePS::FParameters>();
 		PassParameters->InputTexture = Last.Texture;
@@ -475,14 +502,10 @@ FScreenPassTexture FSSMSSceneViewExtension::RenderSSMS_RenderThread(
 		PassParameters->BaseTexture = BaseSceneColor.Texture;
 		PassParameters->BaseSampler = BilinearClampSampler;
 		PassParameters->Base = GetScreenPassTextureViewportParameters(FScreenPassTextureViewport(BaseSceneColor));
-		PassParameters->FogMaskTexture = FogMaskTexture;
-		PassParameters->FogMaskSampler = BilinearClampSampler;
-		PassParameters->FadeRampTexture = FadeRampTextureRHI;
-		PassParameters->FadeRampSampler = BilinearClampSampler;
-		PassParameters->FadeRampLUT = FadeRampLUTSRV;
+		BindMaskAndRamp(PassParameters);
 		PassParameters->CombineParams = FVector4f(
 			SampleScale,
-			ClampedRadius,
+			FMath::Max(Scattering.ScatteringGain, 0.0f) * (Scattering.bLegacyGain ? Blend.Gain / ClampedRadius : 1.0f),
 			FMath::Clamp(Scattering.Intensity, 0.0f, 1.0f),
 			static_cast<float>(FadePresetIndex));
 		PassParameters->DebugViewMode = DebugViewMode;

@@ -6,6 +6,10 @@ SSMS approximates physical multiple scattering in participating media (fog, mist
 
 For step-by-step setup, tuning, and troubleshooting, see **[INSTRUCTIONS.md](INSTRUCTIONS.md)**.
 
+See the [rendering audit and research notes](docs/SSMS-audit.md) for the original findings, implementation status and reproducible checks.
+
+**Upgrading from 1.0** — The scattering pyramid now preserves uniform brightness across resolutions. Existing scenes also use this default. Enable **Legacy Gain** to recover the previous level-dependent gain, or tune **Scattering Gain** for a consistent brightness multiplier. The exposure, median and fog fixes apply in both modes.
+
 ---
 
 ## Sample Comparison (`/SSMS/Maps/SSMSSample`)
@@ -20,13 +24,15 @@ Rendered in Unreal Engine 5.8 (`1280x720`) using the included sample scene (`/SS
 | :---: | :---: |
 | ![Fog + SSMS](docs/images/03_fog_plus_ssms.png) | ![Height Fog + SSMS](docs/images/04_height_fog_plus_ssms.png) |
 
-| Debug: Fog Mask (`r.SSMS.DebugView 1`) | Debug: Scattering Blur Buffer (`r.SSMS.DebugView 3`) |
-| :---: | :---: |
-| ![Debug Fog Mask](docs/images/05_debug_fog_mask.png) | ![Debug Scattering Buffer](docs/images/06_debug_scattering_buffer.png) |
+| Fog mask (`r.SSMS.DebugView 1`) | Fade ramp (`r.SSMS.DebugView 2`) | Normalized blur (`r.SSMS.DebugView 3`) |
+| :---: | :---: | :---: |
+| ![Debug fog mask](docs/images/05_debug_fog_mask.png) | ![Fade-adjusted mask](docs/images/07_debug_fade.png) | ![Debug scattering buffer](docs/images/06_debug_scattering_buffer.png) |
 
 ---
 
 ## Installation & Quick Start
+
+For the prebuilt Win64 plugin, download the plugin ZIP from the [GitHub release](https://github.com/Tzeentchnet/SSFog/releases/latest) and extract its `SSMS` folder into `<YourProject>/Plugins/`. The binary was built with Unreal Engine 5.8.4. For a source build, follow the steps below.
 
 1. Copy or clone this repository into `<YourProject>/Plugins/SSMS` (so `SSMS.uplugin` sits at `<YourProject>/Plugins/SSMS/SSMS.uplugin`).
 2. Generate project files and build your project in Unreal Engine 5.8, or enable **Screen Space Multiple Scattering (SSMS)** under **Edit -> Plugins -> Rendering**.
@@ -46,13 +52,13 @@ See [INSTRUCTIONS.md](INSTRUCTIONS.md) for full details.
 | --- | --- | --- |
 | *(implicit)* | `bApplyGlobalFog` | When false, skips modifying scene color and only outputs the fog mask for scattering. |
 | `distanceFog` | `bDistanceFog` | Enables distance-based fog. |
-| `excludeFarPixels` | `bExcludeFarPixels` | Excludes sky/far-plane pixels from distance fog (`DeviceZ == 0`). |
+| `excludeFarPixels` | `bExcludeFarPixels` | Excludes clear-depth pixels (`DeviceZ == 0`) from both fog terms. |
 | `useRadialDistance` | `bUseRadialDistance` | Uses radial Euclidean distance instead of view-Z depth. |
 | `heightFog` | `bHeightFog` | Enables Lengyel half-space height fog (adapted to UE Z-up). |
 | `height` | `Height` | Fog top Z coordinate in centimeters (converted to meters in shader). |
 | `heightDensity` | `HeightDensity` | Height falloff density `[0.001, 100]`. |
 | `startDistance` | `StartDistance` | Distance in centimeters before fog begins. |
-| `maxDensity` | `MaxDensity` | Clamps max fog blend `[0, 1]` so bright lights shine through. |
+| `maxDensity` | `MaxDensity` | Caps color blending. The scattering mask remains independent. |
 | `energyLoss` | `EnergyLoss` | Darkens scene color by `pow(fogFac, EnergyLoss)` `[0, 100]`. |
 | `fogColor` | `FogColor` | Base fog color (linear). |
 | `fogTint` | `FogTint` | Additional tint applied to fog color. |
@@ -65,10 +71,12 @@ See [INSTRUCTIONS.md](INSTRUCTIONS.md) for full details.
 | Unity (`SSMS.cs`) | UE 5.8 (`FSSMSScatteringSettings`) | Notes |
 | --- | --- | --- |
 | *(component enabled)* | `bEnableScattering` | Enables the screen-space scattering mip pyramid passes. |
-| `thresholdLinear` | `Threshold` | Linear brightness threshold `>= 0`. |
+| `thresholdLinear` | `Threshold` | Scene-linear brightness threshold `>= 0`, independent of pre-exposure. |
 | `softKnee` | `SoftKnee` | Soft-knee transition `[0, 1]`. |
 | `radius` | `Radius` | Veiling scatter extent `[1, 7]`. |
 | `blurWeight` | `BlurWeight` | Combiner weight `[0.1, 100]`. |
+| | `bLegacyGain` | Restore the original resolution-dependent gain. Defaults to false. |
+| | `ScatteringGain` | Nonnegative brightness multiplier on the filtered light. Defaults to 1. |
 | `intensity` | `Intensity` | Final scatter blend factor `[0, 1]`. |
 | `highQuality` | `bHighQuality` | Full-res prefilter + 9-tap tent upsample vs half-res + 4-tap box. |
 | `antiFlicker` | `bAntiFlicker` | 5-tap median prefilter + Karis luma-weighted first downsample. |
@@ -92,5 +100,27 @@ See [INSTRUCTIONS.md](INSTRUCTIONS.md) for full details.
 ## UE 5.8 Architecture Notes
 
 - **Render Dependency Graph (RDG) & `FWorldSceneViewExtension`**: Integrates into UE's post-processing pipeline via `SubscribeToPostProcessingPass` without modifying engine source.
-- **TSR / Screen Percentage Safe**: `SSMSGlobalFog.usf` maps post-process `SceneColor` viewport UVs to `SceneDepthTexture` UVs using `ViewportUVToBufferUV`, supporting both pre-upscale (`BeforeDOF`, `AfterDOF`) and post-upscale (`BeforeBloom`) injection stages.
+- **TSR / Screen Percentage**: `SSMSGlobalFog.usf` maps viewport UVs to scene depth using `ViewportUVToBufferUV`. Fog-only, debug and scattering outputs preserve the input view rectangle unless Unreal supplies an override.
 - **Large World Coordinates (LWC) & Z-Up**: View origin height relative to `Fog.Height` is computed on the CPU in double precision before converting to meters, and shader world-space reconstruction uses `View.ScreenToTranslatedWorld` and `View.TranslatedWorldCameraOrigin`.
+
+## References
+
+### Original implementations
+
+- [OCASM · Screen Space Multiple Scattering](https://github.com/OCASM/SSMS) — Unity fog, optical mask, [fade textures](https://github.com/OCASM/SSMS/tree/06653da7b5ed56c1f9bc219da2f4c6463655980a/Resources/Textures) and [scattering shader](https://github.com/OCASM/SSMS/blob/06653da7b5ed56c1f9bc219da2f4c6463655980a/Resources/Shaders/SSMS.cginc).
+- [Keijiro Takahashi · KinoBloom](https://github.com/keijiro/KinoBloom) — the bloom pyramid adapted by OCASM.
+
+### Papers
+
+- Elek, Ritschel and Seidel, [Real-Time Screen-Space Scattering in Homogeneous Environments](https://ieeexplore.ieee.org/document/6449233/) — hierarchical scattering and light leakage.
+- Iser, [Real-time Light Transport in Analytically Integrable Quasi-heterogeneous Media](https://elek.pub/projects/CESCG2018/Iser2018.pdf) — varying density and spatially varying blur.
+- Narasimhan and Nayar, [Shedding Light on the Weather](https://cave.cs.columbia.edu/Statics/publications/pdfs/Narasimhan_CVPR03.pdf) — the shape of light halos in participating media.
+- Kopf et al., [Joint Bilateral Upsampling](https://johanneskopf.de/publications/jbu/) — guided reconstruction of low-resolution buffers.
+- Lengyel, [Unified Distance Formulas for Halfspace Fog](https://www.terathon.com/lengyel/Lengyel-UnifiedFog.pdf) — integration across a height plane.
+
+### Related implementations and engine guidance
+
+- [Bevy bloom shader](https://github.com/bevyengine/bevy/blob/v0.17.3/crates/bevy_post_process/src/bloom/bloom.wgsl) and [blend states](https://github.com/bevyengine/bevy/blob/v0.17.3/crates/bevy_post_process/src/bloom/upsampling_pipeline.rs) — downsampling and mip blending.
+- [VolumetricLights bilateral shader](https://github.com/SlightlyMad/VolumetricLights/blob/master/Assets/Shaders/BilateralBlur.shader) — depth-aware blur and reconstruction.
+- [Froyok's Unreal bloom walkthrough](https://www.froyok.fr/blog/2021-12-ue4-custom-bloom/) and PrettyPostProcess [downsample](https://github.com/EscapeEntertainment/PrettyPostProcess/blob/master/Shaders/Downsample.usf) and [upsample](https://github.com/EscapeEntertainment/PrettyPostProcess/blob/master/Shaders/Upsample.usf) shaders — alternative Unreal filtering passes.
+- Epic Games, [Auto Exposure](https://dev.epicgames.com/documentation/unreal-engine/auto-exposure-in-unreal-engine) and [Temporal Super Resolution](https://dev.epicgames.com/documentation/en-us/unreal-engine/temporal-super-resolution-in-unreal-engine) — scene color units and post-process timing.

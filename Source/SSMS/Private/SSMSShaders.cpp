@@ -15,6 +15,11 @@ bool FSSMSGlobalFogPS::ShouldCompilePermutation(const FGlobalShaderPermutationPa
 	return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
 }
 
+bool FSSMSMaskDebugPS::ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+{
+	return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+}
+
 bool FSSMSPrefilterPS::ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 {
 	return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
@@ -36,6 +41,7 @@ bool FSSMSFinalCombinePS::ShouldCompilePermutation(const FGlobalShaderPermutatio
 }
 
 IMPLEMENT_GLOBAL_SHADER(FSSMSGlobalFogPS, "/Plugin/SSMS/Private/SSMSGlobalFog.usf", "MainPS", SF_Pixel);
+IMPLEMENT_GLOBAL_SHADER(FSSMSMaskDebugPS, "/Plugin/SSMS/Private/SSMS.usf", "MaskDebugPS", SF_Pixel);
 IMPLEMENT_GLOBAL_SHADER(FSSMSPrefilterPS, "/Plugin/SSMS/Private/SSMS.usf", "PrefilterPS", SF_Pixel);
 IMPLEMENT_GLOBAL_SHADER(FSSMSDownsamplePS, "/Plugin/SSMS/Private/SSMS.usf", "DownsamplePS", SF_Pixel);
 IMPLEMENT_GLOBAL_SHADER(FSSMSUpsamplePS, "/Plugin/SSMS/Private/SSMS.usf", "UpsamplePS", SF_Pixel);

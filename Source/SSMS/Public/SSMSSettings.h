@@ -9,7 +9,6 @@
 
 class UCurveFloat;
 class UTexture2D;
-class FTextureResource;
 
 /** Fog attenuation curve matching Unity's FogMode values (mapped +1 in shader). */
 UENUM(BlueprintType)
@@ -58,7 +57,7 @@ struct SSMS_API FSSMSGlobalFogSettings
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "SSMS|Global Fog")
 	bool bDistanceFog = true;
 
-	/** Exclude far-plane / skybox pixels (DeviceZ == 0) from distance-based fog? */
+	/** Exclude clear-depth pixels (DeviceZ == 0) from both distance and height fog. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "SSMS|Global Fog")
 	bool bExcludeFarPixels = true;
 
@@ -82,7 +81,7 @@ struct SSMS_API FSSMSGlobalFogSettings
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "SSMS|Global Fog", meta = (ClampMin = "0.0", UIMin = "0.0"))
 	float StartDistance = 0.0f;
 
-	/** Clips maximum fog opacity. Values < 1.0 allow bright lights to shine through dense fog. */
+	/** Caps fog color opacity. The scattering mask is independent of this limit. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "SSMS|Global Fog", meta = (ClampMin = "0.0", ClampMax = "1.0", UIMin = "0.0", UIMax = "1.0"))
 	float MaxDensity = 0.999f;
 
@@ -110,7 +109,7 @@ struct SSMS_API FSSMSGlobalFogSettings
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "SSMS|Global Fog", meta = (ClampMin = "0.0", UIMin = "0.0", EditCondition = "FogMode == ESSMSFogMode::Linear"))
 	float FogStart = 0.0f;
 
-	/** Linear fog end distance (in centimeters). */
+	/** Linear fog end distance (cm). An end at or before the start gives a hard step at the start. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "SSMS|Global Fog", meta = (ClampMin = "0.0", UIMin = "0.0", EditCondition = "FogMode == ESSMSFogMode::Linear"))
 	float FogEnd = 30000.0f;
 };
@@ -137,9 +136,17 @@ struct SSMS_API FSSMSScatteringSettings
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "SSMS|Scattering", meta = (ClampMin = "1.0", ClampMax = "7.0", UIMin = "1.0", UIMax = "7.0"))
 	float Radius = 7.0f;
 
-	/** Gives more strength to the blur texture during the upsample combiner loop. */
+	/** Relative strength of the coarser levels in the blur pyramid. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "SSMS|Scattering", meta = (ClampMin = "0.1", ClampMax = "100.0", UIMin = "0.1", UIMax = "100.0"))
 	float BlurWeight = 1.0f;
+
+	/** Restore the original resolution-dependent scattering gain for scenes tuned to SSMS 1.0. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "SSMS|Scattering")
+	bool bLegacyGain = false;
+
+	/** Multiplier on the scattered light, independent of the number of blur levels in normalized mode. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "SSMS|Scattering", meta = (ClampMin = "0.0", UIMax = "4.0"))
+	float ScatteringGain = 1.0f;
 
 	/** Final blend factor of the scattered result image. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "SSMS|Scattering", meta = (ClampMin = "0.0", ClampMax = "1.0", UIMin = "0.0", UIMax = "1.0"))
@@ -179,6 +186,5 @@ struct FSSMSRenderSettings
 	ESSMSInjectionStage InjectionStage = ESSMSInjectionStage::BeforeBloom;
 	FSSMSGlobalFogSettings GlobalFog;
 	FSSMSScatteringSettings Scattering;
-	FTextureResource* FadeRampTextureResource = nullptr;
 	TArray<float> CustomCurveLUT;
 };

@@ -33,4 +33,5 @@ private:
 
 	TWeakObjectPtr<USSMSWorldSubsystem> Subsystem;
 	FSSMSRenderSettings CachedRenderSettings_RenderThread;
+	FTextureRHIRef FadeRampTexture_RenderThread;
 };

@@ -15,9 +15,12 @@ float Brightness(float3 C)
 	return max(max(C.r, C.g), C.b);
 }
 
-float3 Median(float3 A, float3 B, float3 C)
+float3 Median5(float3 Center, float3 Left, float3 Right, float3 Up, float3 Down)
 {
-	return A + B + C - min(min(A, B), C) - max(max(A, B), C);
+	// Discard the smallest and largest neighbors, then insert the center.
+	float3 A = max(min(Left, Right), min(Up, Down));
+	float3 B = min(max(Left, Right), max(Up, Down));
+	return clamp(Center, min(A, B), max(A, B));
 }
 
 float3 SafeHDR(float3 C)
